@@ -65,6 +65,9 @@ namespace Site_2024.Web.Api.Services
 
                     conn.Open();
                     rowsAffected = cmd.ExecuteNonQuery();
+                    // Output parameters are populated after execution. Invoke the caller
+                    // before disposing the command, including when SET NOCOUNT ON is used.
+                    returnParameters?.Invoke(cmd.Parameters);
                 }
             }
 
