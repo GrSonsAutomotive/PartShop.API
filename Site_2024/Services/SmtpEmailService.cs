@@ -525,7 +525,7 @@ namespace Site_2024.Web.Api.Services
             client.Credentials = new NetworkCredential(
                 _settings.SmtpUsername,
                 _settings.SmtpPassword);
-            client.Send(mail);
+            MailtrapSandboxPacer.Send(_settings.SmtpHost, () => client.Send(mail));
         }
 
         private static void ValidateReturnCustomerEmail(RefundRequest model)

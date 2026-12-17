@@ -72,6 +72,19 @@ Check(customer.Body.Contains("Your offer (one unit): USD 75.25") && customer.Bod
 Check(lookup.Part.Price == 100m && lookup.Part.Quantity == 1, "An offer must not change price or reserve stock");
 Console.WriteLine("PASS: Offer validation, sales routing, both SMTP deliveries, authoritative price, links, duplicate suppression, and unchanged inventory. Loopback only; no real email sent.");
 
+Check(MailtrapSandboxPacer.IsSandbox(" SANDBOX.SMTP.MAILTRAP.IO "), "Sandbox host should be recognized");
+Check(!MailtrapSandboxPacer.IsSandbox("smtp.gmail.com") && !MailtrapSandboxPacer.IsSandbox("live.smtp.mailtrap.io") &&
+    !MailtrapSandboxPacer.IsSandbox("127.0.0.1"), "Only sandbox SMTP should be paced");
+long firstCompleted = 0;
+MailtrapSandboxPacer.Send("sandbox.smtp.mailtrap.io", () => firstCompleted = System.Diagnostics.Stopwatch.GetTimestamp());
+long nextStarted = 0;
+MailtrapSandboxPacer.Send("sandbox.smtp.mailtrap.io", () => nextStarted = System.Diagnostics.Stopwatch.GetTimestamp());
+Check(System.Diagnostics.Stopwatch.GetElapsedTime(firstCompleted, nextStarted) >= TimeSpan.FromSeconds(2), "Sandbox attempts must be spaced by at least two seconds");
+bool productionCalled = false;
+MailtrapSandboxPacer.Send("smtp.gmail.com", () => productionCalled = true);
+Check(productionCalled, "Production SMTP must still execute");
+Console.WriteLine("PASS: Sandbox-only SMTP pacing; live SMTP bypass.");
+
 public class PartLookup : DispatchProxy
 {
     public Part Part { get; set; } = null!;
