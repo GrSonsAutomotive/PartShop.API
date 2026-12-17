@@ -53,11 +53,15 @@ public sealed class ShippingPolicyManagementController : ControllerBase
     }
 
     [HttpDelete("{id:int}")]
-    public IActionResult Delete(int id)
+    public IActionResult Delete(int id, [FromQuery] bool retireMapped = false)
     {
         try
         {
-            data.ExecuteNonQuery("dbo.ShippingPolicies_ManageDelete", inputParamMapper: p => p.Add("@Id", SqlDbType.Int).Value = id);
+            data.ExecuteNonQuery("dbo.ShippingPolicies_ManageDelete", inputParamMapper: p =>
+            {
+                p.Add("@Id", SqlDbType.Int).Value = id;
+                p.Add("@RetireMapped", SqlDbType.Bit).Value = retireMapped;
+            });
             return Ok(new { isSuccessful = true });
         }
         catch (SqlException ex) when (ex.Number == 51103) { return NotFound(new { errors = new[] { ex.Message } }); }
