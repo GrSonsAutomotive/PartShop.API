@@ -33,5 +33,7 @@ namespace Site_2024.Web.Api.Requests
 
         [Range(1, int.MaxValue)]
         public int? PartId { get; set; }
+
+        public decimal? OfferAmount { get; set; }
     }
 }
