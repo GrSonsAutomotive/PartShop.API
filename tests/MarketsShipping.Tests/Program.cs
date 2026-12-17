@@ -18,4 +18,25 @@ foreach (var entry in json.GetProperty("optionDefinitionsToCreate").EnumerateArr
  Check(g.GetProperty("conditions").GetProperty("collectionsToAdd")[0].GetString()=="collection","collection scoped");
  Check(g.GetProperty("conditions").GetProperty("originLocationsToAdd")[0].GetString()=="location","location scoped");
 }
+var sample = JsonSerializer.SerializeToElement(new {
+    __typename="DeliveryFlatRateOptionDefinition", name="Priority", currency="USD", isActive=true,
+    freeDeliveryMinimumValue=(object?)null,
+    rateGroups=new {pageInfo=new {hasNextPage=false},nodes=new[] {new {
+        conditions=new {
+            collections=new {nodes=new[] {new {id="collection"}},pageInfo=new {hasNextPage=false}},
+            originLocations=new {nodes=new[] {new {id="location"}},pageInfo=new {hasNextPage=false}}
+        },
+        rate=new {price=new {amount="15.0",currencyCode="USD"},transitTimeMinSeconds=(int?)null,transitTimeMaxSeconds=(int?)null}
+    }}}
+});
+Check(MarketsShippingPlan.Matches(sample, domestic[1],"collection","location"),"verified matching rate");
+Check(!MarketsShippingPlan.Matches(sample, domestic[1],"wrong-collection","location"),"reject wrong collection");
+Check(!MarketsShippingPlan.Matches(sample, domestic[1],"collection","wrong-location"),"reject wrong location");
+Check(!MarketsShippingPlan.Matches(sample, new MarketsRate("Priority",16m),"collection","location"),"reject wrong price");
+Check(!MarketsShippingPlan.Matches(sample, new MarketsRate("Economy",15m),"collection","location"),"reject wrong option label");
+Check(!MarketsShippingPlan.Matches(sample, new MarketsRate("Priority",15m,86400,172800),"collection","location"),"reject wrong estimate");
+var partial=JsonDocument.Parse(sample.GetRawText().Replace("false","true")).RootElement;
+Check(!MarketsShippingPlan.Matches(partial,domestic[1],"collection","location"),"reject incomplete verification");
+try { MarketsShippingPlan.Name(new MarketsShippingDraft{FreeStandard=false,Economy=25,International=69}); throw new Exception("missing paid Standard accepted"); } catch(ArgumentException) {}
+try { MarketsShippingPlan.Name(new MarketsShippingDraft{Economy=15,International=17,Express=0}); throw new Exception("zero Express accepted"); } catch(ArgumentException) {}
 Console.WriteLine("Markets shipping plan tests passed.");
