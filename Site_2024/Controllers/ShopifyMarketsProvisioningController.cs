@@ -133,6 +133,210 @@ public sealed class ShopifyMarketsProvisioningController : ControllerBase
         return verified.ToArray();
     }
 
+
+    private sealed record Retirement(string Name, string Collection, string Request, string Options);
+    private sealed record RetirementPlan(string Domestic, string International, string Location,
+        string[] DomesticIds, string[] InternationalIds, MarketsRate[] DomesticRates, MarketsRate[] InternationalRates);
+    public sealed class RetirementRequest
+    {
+        public string Confirmation { get; set; } = "";
+    }
+
+    private Retirement? GetRetirement(int id)
+    {
+        Retirement? row = null;
+        data.ExecuteCmd("dbo.ShippingPolicyMarkets_RetirementRead", p => p.Add("@Id", SqlDbType.Int).Value = id,
+            (r, _) => row = new Retirement(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3)));
+        return row;
+    }
+
+    private static RetirementPlan ParseRetirement(Retirement row)
+    {
+        using var a = JsonDocument.Parse(row.Request);
+        using var b = JsonDocument.Parse(row.Options);
+        var request = a.RootElement;
+        var options = b.RootElement;
+        string Required(JsonElement e, string key) => e.GetProperty(key).GetString() ?? throw new InvalidOperationException("Missing recorded identifier.");
+        string[] Ids(string key) => options.GetProperty(key).EnumerateArray().Select(x => x.GetString() ?? "").ToArray();
+        var domestic = Required(options, "domestic");
+        var international = Required(options, "international");
+        var location = Required(options, "location");
+        if (domestic == international || domestic != Required(request, "domestic") ||
+            international != Required(request, "international") || location != Required(request, "location"))
+            throw new InvalidOperationException("Saved market or location identifiers conflict.");
+        var d = Ids("domesticIds");
+        var i = Ids("internationalIds");
+        _ = MarketsShippingPlan.DeleteInput(d);
+        _ = MarketsShippingPlan.DeleteInput(i);
+        if (d.Intersect(i, StringComparer.Ordinal).Any()) throw new InvalidOperationException("Duplicate saved option identifiers.");
+        var dr = request.GetProperty("dRates").Deserialize<MarketsRate[]>() ?? throw new InvalidOperationException("Missing saved domestic rates.");
+        var ir = request.GetProperty("iRates").Deserialize<MarketsRate[]>() ?? throw new InvalidOperationException("Missing saved international rates.");
+        if (dr.Length != d.Length || ir.Length != i.Length || dr.Length < 2 || dr.Length > 3 || ir.Length != 1)
+            throw new InvalidOperationException("Saved rate counts do not match.");
+        return new(domestic, international, location, d, i, dr, ir);
+    }
+
+    private async Task VerifyEmptyCollection(int id, string gid, string name)
+    {
+        var snapshot = await admin.GetShippingCollectionAsync(gid);
+        if (snapshot == null || snapshot.CollectionGid != gid || snapshot.ProductCount != 0 ||
+            snapshot.Handle != $"site-shipping-class-{id}" || snapshot.Title != $"[SHIPPING] Site_2024 - {name}" ||
+            snapshot.Sources.Count != 1 || snapshot.ShippingClassTags.Count != 1 ||
+            snapshot.ShippingClassTags[0] != $"ShippingClass_{id}")
+            throw new InvalidOperationException("Collection is missing, nonempty, or its ownership has changed.");
+        var source = snapshot.Sources[0];
+        if (source.HasExplicitSelections || source.HasExclusions || source.TagConditions.Count != 1 ||
+            source.TagConditions[0].Values.Count != 1 || source.TagConditions[0].Values[0] != $"ShippingClass_{id}")
+            throw new InvalidOperationException("Collection source has changed.");
+    }
+
+    // Inspect all markets, including inactive markets. Abort if any nested
+    // collection connection is incomplete; do not infer absence from a sample.
+    private async Task<Dictionary<string, HashSet<string>>> CollectionRateReferences(string accessToken, string gid, CancellationToken ct)
+    {
+        var markets = await Pages(accessToken, @"query($after: String) { markets(first: 20, after: $after) {
+            pageInfo { hasNextPage endCursor } nodes { id delivery { shipping { isEnabled } } }
+        } }", null, "markets", ct);
+        var refs = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var market in markets)
+        {
+            var delivery = market.GetProperty("delivery");
+            if (delivery.ValueKind == JsonValueKind.Null || delivery.GetProperty("shipping").ValueKind == JsonValueKind.Null) continue;
+            var marketId = Id(market);
+            var options = await Pages(accessToken, @"query($id: ID!, $after: String) { market(id: $id) { delivery { shipping {
+                optionDefinitions(first: 5, after: $after) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { id includedCollections(first: 100) { pageInfo { hasNextPage } nodes { id } } }
+                }
+            } } } }", marketId, "market.delivery.shipping.optionDefinitions", ct);
+            var hits = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var option in options)
+            {
+                var collections = option.GetProperty("includedCollections");
+                if (collections.ValueKind == JsonValueKind.Null ||
+                    collections.GetProperty("pageInfo").GetProperty("hasNextPage").GetBoolean())
+                    throw new InvalidOperationException("Incomplete rate-collection audit; deletion blocked.");
+                if (collections.GetProperty("nodes").EnumerateArray().Any(x => Id(x) == gid)) hits.Add(Id(option));
+            }
+            if (hits.Count > 0) refs.Add(marketId, hits);
+        }
+        return refs;
+    }
+
+    private async Task VerifyRetirementRates(string accessToken, string gid, RetirementPlan plan, CancellationToken ct)
+    {
+        var references = await CollectionRateReferences(accessToken, gid, ct);
+        if (references.Count != 2 || !references.TryGetValue(plan.Domestic, out var domestic) ||
+            !domestic.SetEquals(plan.DomesticIds) || !references.TryGetValue(plan.International, out var international) ||
+            !international.SetEquals(plan.InternationalIds))
+            throw new InvalidOperationException("Collection has missing or unexpected shipping option references.");
+        if (!MarketsShippingPlan.OwnedRatesMatch(await OptionDetails(accessToken, plan.Domestic, ct),
+            plan.DomesticIds, plan.DomesticRates, gid, plan.Location) ||
+            !MarketsShippingPlan.OwnedRatesMatch(await OptionDetails(accessToken, plan.International, ct),
+            plan.InternationalIds, plan.InternationalRates, gid, plan.Location))
+            throw new InvalidOperationException("Saved rate options have changed or are shared; deletion blocked.");
+    }
+
+    private async Task RemoveRates(string accessToken, string market, string[] ids, MarketsRate[] rates,
+        string gid, string location, CancellationToken ct)
+    {
+        var details = await OptionDetails(accessToken, market, ct);
+        if (!MarketsShippingPlan.OwnedRatesMatch(details, ids, rates, gid, location))
+            throw new InvalidOperationException("Rate ownership changed before deletion.");
+        var before = details.Select(Id).ToHashSet(StringComparer.Ordinal);
+        var payload = await Graph(accessToken, @"mutation($id: ID!, $input: MarketUpdateInput!) {
+            marketUpdate(id: $id, input: $input) { market { id } userErrors { field message } }
+        }", new { id = market, input = MarketsShippingPlan.DeleteInput(ids) }, ct);
+        var result = payload.GetProperty("marketUpdate");
+        if (result.GetProperty("userErrors").GetArrayLength() != 0)
+            throw new InvalidOperationException("Shopify rejected rate deletion: " + result.GetProperty("userErrors"));
+        var after = (await Options(accessToken, market, ct)).Select(Id).ToHashSet(StringComparer.Ordinal);
+        before.ExceptWith(ids);
+        if (ids.Any(after.Contains) || !before.IsSubsetOf(after))
+            throw new InvalidOperationException("Rate deletion could not be verified or another option disappeared.");
+    }
+
+    private void RetirementStage(int id, string action, string? collection = null) =>
+        data.ExecuteNonQuery("dbo.ShippingPolicyMarkets_RetirementStep", p =>
+        {
+            p.Add("@Id", SqlDbType.Int).Value = id;
+            p.Add("@Action", SqlDbType.NVarChar, 40).Value = action;
+            p.Add("@CollectionGid", SqlDbType.NVarChar, 255).Value = (object?)collection ?? DBNull.Value;
+        });
+
+    [HttpPost("{id:int}/retire")]
+    public async Task<IActionResult> Retire(int id, RetirementRequest request, CancellationToken ct)
+    {
+        if (!IsDev || !settings.AllowMarketDrivenShippingCollectionSourceWrites || !settings.IsAsyncShippingStoreAuthorized())
+            return Conflict(Error("Retirement is restricted to the authorized DEV store."));
+        if (id <= 0 || request.Confirmation != "DELETE_UNUSED_SHOPIFY_SHIPPING_PROFILE")
+            return BadRequest(Error("Explicit shipping profile deletion confirmation is required."));
+        string stage = "Preflight";
+        bool begun = false;
+        try
+        {
+            var row = GetRetirement(id);
+            if (row == null) return Conflict(Error("Only active, verified, unused Markets-provisioned policies may be deleted."));
+            var plan = ParseRetirement(row);
+            var accessToken = await token.GetAccessTokenAsync();
+            var identity = await Graph(accessToken, "query { shop { myshopifyDomain features { marketDrivenShipping } } currentAppInstallation { accessScopes { handle } } }", new { }, ct);
+            var shop = identity.GetProperty("shop");
+            var scopes = identity.GetProperty("currentAppInstallation").GetProperty("accessScopes").EnumerateArray().Select(x => x.GetProperty("handle").GetString()).ToArray();
+            if (shop.GetProperty("myshopifyDomain").GetString() != DevShop ||
+                !shop.GetProperty("features").GetProperty("marketDrivenShipping").GetBoolean() ||
+                !scopes.Contains("read_markets") || !scopes.Contains("write_markets") || !scopes.Contains("write_products"))
+                return Conflict(Error("Shopify DEV identity or permissions could not be verified."));
+            await VerifyEmptyCollection(id, row.Collection, row.Name);
+            await VerifyRetirementRates(accessToken, row.Collection, plan, ct);
+
+            // SQL claims the policy and prevents new assignments before any write.
+            stage = "Begin";
+            RetirementStage(id, "Begin", row.Collection);
+            begun = true;
+            stage = "Domestic";
+            await RemoveRates(accessToken, plan.Domestic, plan.DomesticIds, plan.DomesticRates, row.Collection, plan.Location, ct);
+            RetirementStage(id, "DomesticRemoved", row.Collection);
+            stage = "International";
+            await RemoveRates(accessToken, plan.International, plan.InternationalIds, plan.InternationalRates, row.Collection, plan.Location, ct);
+            RetirementStage(id, "InternationalRemoved", row.Collection);
+
+            stage = "Collection";
+            if ((await CollectionRateReferences(accessToken, row.Collection, ct)).Count != 0)
+                throw new InvalidOperationException("Collection still has market shipping references.");
+            await VerifyEmptyCollection(id, row.Collection, row.Name);
+            var deletion = await Graph(accessToken, @"mutation($input: CollectionDeleteInput!) {
+                collectionDelete(input: $input) { deletedCollectionId userErrors { field message } }
+            }", new { input = new { id = row.Collection } }, ct);
+            var result = deletion.GetProperty("collectionDelete");
+            if (result.GetProperty("userErrors").GetArrayLength() != 0 ||
+                result.GetProperty("deletedCollectionId").GetString() != row.Collection)
+                throw new InvalidOperationException("Shopify collection deletion not confirmed.");
+            if (await admin.GetShippingCollectionAsync(row.Collection) != null)
+                throw new InvalidOperationException("Shopify collection still exists.");
+            RetirementStage(id, "CollectionRemoved", row.Collection);
+
+            stage = "Finalize";
+            RetirementStage(id, "Finalize", row.Collection);
+            return Ok(new { item = new { id, name = row.Name, collectionGid = row.Collection, retired = true } });
+        }
+        catch (SqlException ex) when (!begun && ex.Number == 51120)
+        {
+            return Conflict(Error("Policy is no longer eligible for retirement. No Shopify writes requested."));
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "DEV shipping profile retirement failed at {Stage} for {PolicyId}", stage, id);
+            if (begun)
+            {
+                try { RetirementStage(id, "ReviewRequired:" + stage); }
+                catch (Exception recordError) { logger.LogError(recordError, "Could not record retirement failure for {PolicyId}", id); }
+            }
+            return StatusCode(begun ? 502 : 409, Error(begun
+                ? $"Policy #{id} is inactive and requires reconciliation at {stage}. Do not retry or recreate."
+                : $"Retirement blocked at {stage}; no Shopify writes requested. Inspect DEV API logs."));
+        }
+    }
+
     [HttpPost]
     public async Task<IActionResult> Create(MarketsShippingDraft draft, CancellationToken ct)
     {

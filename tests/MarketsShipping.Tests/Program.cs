@@ -39,4 +39,14 @@ var partial=JsonDocument.Parse(sample.GetRawText().Replace("false","true")).Root
 Check(!MarketsShippingPlan.Matches(partial,domestic[1],"collection","location"),"reject incomplete verification");
 try { MarketsShippingPlan.Name(new MarketsShippingDraft{FreeStandard=false,Economy=25,International=69}); throw new Exception("missing paid Standard accepted"); } catch(ArgumentException) {}
 try { MarketsShippingPlan.Name(new MarketsShippingDraft{Economy=15,International=17,Express=0}); throw new Exception("zero Express accepted"); } catch(ArgumentException) {}
+var deleteId="gid://shopify/DeliveryFlatRateOptionDefinition/123";
+var deletion=JsonSerializer.SerializeToElement(MarketsShippingPlan.DeleteInput(new[]{deleteId})).GetProperty("delivery").GetProperty("shipping");
+Check(deletion.GetProperty("optionDefinitionsToDelete")[0].GetString()==deleteId,"targeted deletion");
+Check(!deletion.TryGetProperty("optionDefinitionsToUpdate",out _) && !deletion.TryGetProperty("optionDefinitionsToCreate",out _),"no shared option edits");
+try { MarketsShippingPlan.DeleteInput(new[]{deleteId,deleteId}); throw new Exception("duplicate deletion accepted"); } catch(ArgumentException) {}
+try { MarketsShippingPlan.DeleteInput(new[]{"gid://shopify/Market/123"}); throw new Exception("wrong deletion type accepted"); } catch(ArgumentException) {}
+var owned=JsonDocument.Parse(sample.GetRawText().Insert(1,"\"id\":\""+deleteId+"\",")).RootElement;
+Check(MarketsShippingPlan.OwnedRatesMatch(new[]{owned},new[]{deleteId},new[]{domestic[1]},"collection","location"),"owned rate deletion");
+Check(!MarketsShippingPlan.OwnedRatesMatch(new[]{owned},new[]{deleteId},new[]{domestic[1]},"other-collection","location"),"reject shared or changed collection");
+Check(!MarketsShippingPlan.OwnedRatesMatch(new[]{owned},new[]{deleteId},new[]{new MarketsRate("Priority",999m)},"collection","location"),"reject modified rate");
 Console.WriteLine("Markets shipping plan tests passed.");

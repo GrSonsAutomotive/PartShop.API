@@ -59,6 +59,32 @@ public static class MarketsShippingPlan
             } }
         }).ToArray() } } };
 
+    public static object DeleteInput(string[] ids)
+    {
+        const string prefix = "gid://shopify/DeliveryFlatRateOptionDefinition/";
+        if (ids.Length == 0 || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length ||
+            ids.Any(x => !x.StartsWith(prefix, StringComparison.Ordinal) ||
+                !long.TryParse(x[prefix.Length..], out var id) || id <= 0))
+            throw new ArgumentException("Only distinct saved flat-rate option IDs may be deleted.");
+        return new { delivery = new { shipping = new { optionDefinitionsToDelete = ids } } };
+    }
+
+    // Only options created for this collection, with unchanged rates, qualify.
+    public static bool OwnedRatesMatch(IEnumerable<JsonElement> options, string[] ids,
+        MarketsRate[] expected, string collection, string location)
+    {
+        if (ids.Length != expected.Length || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
+            return false;
+        var matched = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rate in expected)
+        {
+            var hits = options.Where(o => ids.Contains(o.GetProperty("id").GetString()) &&
+                Matches(o, rate, collection, location)).ToArray();
+            if (hits.Length != 1 || !matched.Add(hits[0].GetProperty("id").GetString()!)) return false;
+        }
+        return matched.SetEquals(ids);
+    }
+
     public static string PickName(IEnumerable<string> names, string preferred, string fallback) =>
         names.Contains(preferred, StringComparer.OrdinalIgnoreCase) ? preferred :
         names.Contains(fallback, StringComparer.OrdinalIgnoreCase) ? fallback : preferred;
