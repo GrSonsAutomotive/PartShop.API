@@ -1,7 +1,7 @@
 name: Validate December production candidate (NO DEPLOY)
 on:
   push:
-    branches: [release/20261217]
+    branches: [release/20261217, release/20261217-shipping-fix]
 permissions:
   contents: read
 jobs:
