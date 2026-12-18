@@ -337,6 +337,94 @@ public sealed class ShopifyMarketsProvisioningController : ControllerBase
         }
     }
 
+
+    // A collection deletion may have succeeded even if the response/read-back
+    // failed. Recover only the two late retirement stages, never creation failures.
+    [HttpPost("{id:int}/reconcile-retirement")]
+    public async Task<IActionResult> ReconcileRetirement(int id, RetirementRequest request, CancellationToken ct)
+    {
+        if (!IsDev || !settings.AllowMarketDrivenShippingCollectionSourceWrites || !settings.IsAsyncShippingStoreAuthorized())
+            return Conflict(Error("Retirement recovery is restricted to the authorized DEV store."));
+        if (id <= 0 || request.Confirmation != "RECONCILE_UNUSED_SHOPIFY_SHIPPING_PROFILE")
+            return BadRequest(Error("Explicit retirement recovery confirmation is required."));
+        string stage = "Read";
+        try
+        {
+            Retirement? candidate = null;
+            data.ExecuteCmd("dbo.ShippingPolicyMarkets_ReconcileRetirementRead",
+                p => p.Add("@Id", SqlDbType.Int).Value = id,
+                (r, _) => candidate = new Retirement(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3)));
+            if (candidate == null)
+                return Conflict(Error("Only unused policies with a late retirement failure are eligible."));
+            var row = candidate;
+            var plan = ParseRetirement(row);
+            stage = "Identity";
+            var accessToken = await token.GetAccessTokenAsync();
+            var identity = await Graph(accessToken, "query { shop { myshopifyDomain features { marketDrivenShipping } } currentAppInstallation { accessScopes { handle } } }", new { }, ct);
+            var shop = identity.GetProperty("shop");
+            var scopes = identity.GetProperty("currentAppInstallation").GetProperty("accessScopes").EnumerateArray().Select(x => x.GetProperty("handle").GetString()).ToArray();
+            if (shop.GetProperty("myshopifyDomain").GetString() != DevShop ||
+                !shop.GetProperty("features").GetProperty("marketDrivenShipping").GetBoolean() ||
+                !scopes.Contains("read_markets") || !scopes.Contains("write_products"))
+                return Conflict(Error("Shopify DEV identity or permissions could not be verified."));
+
+            stage = "RateAudit";
+            var saved = plan.DomesticIds.Concat(plan.InternationalIds).ToHashSet(StringComparer.Ordinal);
+            var markets = await Pages(accessToken, @"query($after: String) { markets(first: 20, after: $after) {
+                pageInfo { hasNextPage endCursor } nodes { id delivery { shipping { isEnabled } } }
+            } }", null, "markets", ct);
+            var inspected = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var market in markets)
+            {
+                var delivery = market.GetProperty("delivery");
+                if (delivery.ValueKind == JsonValueKind.Null || delivery.GetProperty("shipping").ValueKind == JsonValueKind.Null) continue;
+                var marketId = Id(market);
+                foreach (var option in await Options(accessToken, marketId, ct))
+                    if (saved.Contains(Id(option)))
+                        return Conflict(Error("A saved Shopify rate still exists. No collection or SQL changes requested."));
+                inspected.Add(marketId);
+            }
+            if (!inspected.Contains(plan.Domestic) || !inspected.Contains(plan.International))
+                return Conflict(Error("Both original markets must be inspected before recovery."));
+            if ((await CollectionRateReferences(accessToken, row.Collection, ct)).Count != 0)
+                return Conflict(Error("Collection still has shipping references. No collection or SQL changes requested."));
+
+            stage = "Collection";
+            async Task<bool> CollectionAbsent()
+            {
+                var snapshot = await Graph(accessToken, "query($id: ID!) { collection(id: $id) { id } }", new { id = row.Collection }, ct);
+                var result = snapshot.GetProperty("collection");
+                if (result.ValueKind == JsonValueKind.Null) return true;
+                if (Id(result) != row.Collection) throw new InvalidOperationException("Unexpected collection identifier.");
+                return false;
+            }
+            if (!await CollectionAbsent())
+            {
+                await VerifyEmptyCollection(id, row.Collection, row.Name);
+                var deletion = await Graph(accessToken, @"mutation($input: CollectionDeleteInput!) {
+                    collectionDelete(input: $input) { deletedCollectionId userErrors { field message } }
+                }", new { input = new { id = row.Collection } }, ct);
+                var result = deletion.GetProperty("collectionDelete");
+                if (result.GetProperty("userErrors").GetArrayLength() != 0 ||
+                    result.GetProperty("deletedCollectionId").GetString() != row.Collection)
+                    throw new InvalidOperationException("Shopify collection deletion not confirmed.");
+            }
+            if (!await CollectionAbsent())
+                return Conflict(Error("Collection still exists. Retirement remains blocked."));
+            stage = "Finalize";
+            data.ExecuteNonQuery("dbo.ShippingPolicyMarkets_ReconcileRetirementFinalize", p => {
+                p.Add("@Id", SqlDbType.Int).Value = id;
+                p.Add("@CollectionGid", SqlDbType.NVarChar, 255).Value = row.Collection;
+            });
+            return Ok(new { item = new { id, name = row.Name, retired = true, collectionGid = row.Collection } });
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "DEV retirement reconciliation failed at {Stage} for {PolicyId}", stage, id);
+            return StatusCode(502, Error($"Retirement recovery blocked at {stage}. Policy remains inactive; inspect DEV API logs."));
+        }
+    }
+
     [HttpPost]
     public async Task<IActionResult> Create(MarketsShippingDraft draft, CancellationToken ct)
     {
