@@ -682,7 +682,7 @@ END CATCH;
 SELECT 'MIGRATION COMMITTED' AS Result;
 SELECT DB_NAME() AS DatabaseName, COUNT_BIG(*) AS PartsCount FROM dbo.Parts;
 SELECT COUNT_BIG(*) AS ShippingPolicyCount FROM dbo.ShippingPolicies;
-SELECT COUNT_BIG(*) AS HistoricalUnavailableCount FROM dbo.Parts WHERE UnavailableSinceUtc IS NOT NULL;
+EXEC sys.sp_executesql N'SELECT COUNT_BIG(*) AS HistoricalUnavailableCount FROM dbo.Parts WHERE UnavailableSinceUtc IS NOT NULL;';
 SELECT x.ObjectName,x.ExpectedType,CASE WHEN OBJECT_ID(N'dbo.'+x.ObjectName,x.ExpectedType) IS NULL THEN 'MISSING' ELSE 'PRESENT' END AS Status
 FROM (VALUES (N'InventoryCleanupDeletedParts',N'U'),
 (N'InventoryCleanupAuditArchive',N'U'),
