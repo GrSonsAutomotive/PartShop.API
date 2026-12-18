@@ -1,0 +1,20 @@
+name: Validate December production candidate (NO DEPLOY)
+on:
+  push:
+    branches: [release/20261217]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet build Site_2024.sln --configuration Release
+      - run: dotnet run --project tests/DevShopifyIsolation.Tests/DevShopifyIsolation.Tests.csproj --configuration Release
+      - run: dotnet run --project tests/MarketsShipping.Tests/MarketsShipping.Tests.csproj --configuration Release
+      - run: dotnet run --project tests/PartOffer.Tests/PartOffer.Tests.csproj --configuration Release
+      - run: dotnet run --project tests/ReferenceDeletion.Tests/ReferenceDeletion.Tests.csproj --configuration Release

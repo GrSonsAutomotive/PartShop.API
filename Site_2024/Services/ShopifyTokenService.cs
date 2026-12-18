@@ -28,6 +28,10 @@ namespace Site_2024.Web.Api.Services
 
         public async Task<string> GetAccessTokenAsync()
         {
+            // Fail closed before a cached token or HTTP call.
+            if (!_settings.IsConfiguredShopAuthorized())
+                throw new InvalidOperationException(
+                    "DEV Shopify isolation blocked or production access not explicitly authorized. No Shopify call was made.");
             if (!string.IsNullOrWhiteSpace(_cachedAccessToken)
                 && DateTime.UtcNow < _expiresAtUtc.AddMinutes(-5))
             {
@@ -46,7 +50,7 @@ namespace Site_2024.Web.Api.Services
 
                 ValidateSettings();
 
-                string shopDomain = NormalizeShopDomain(_settings.ShopDomain);
+                string shopDomain = _settings.ConfiguredShop;
                 string tokenUrl = $"https://{shopDomain}/admin/oauth/access_token";
 
                 using FormUrlEncodedContent content = new FormUrlEncodedContent(new Dictionary<string, string>

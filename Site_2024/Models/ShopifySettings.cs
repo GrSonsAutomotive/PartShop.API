@@ -7,6 +7,31 @@ namespace Site_2024.Web.Api.Models
         public string ClientSecret { get; set; } = string.Empty;
         public string ApiVersion { get; set; } = "2026-04";
 
+        // General Shopify access is deliberately isolated from destructive feature flags.
+        public const string DevelopmentShop = "gr-sons-shipping-dev.myshopify.com";
+        public const string ProductionShop = "bx7ns0-2i.myshopify.com";
+        public bool AllowProductionStoreAccess { get; set; } = false;
+        public bool AllowProductionMarketsProvisioningWrites { get; set; } = false;
+        public string ConfiguredShop => (ShopDomain ?? "").Trim().ToLowerInvariant();
+
+        public bool IsConfiguredShopAuthorized()
+        {
+            if (!AllowProductionStoreAccess)
+                return ConfiguredShop == DevelopmentShop;
+            // Never let the known DEV App Service use the production store even if
+            // an operator accidentally copies the production opt-in.
+            var site = Environment.GetEnvironmentVariable("WEBSITE_SITE_NAME") ?? "";
+            return ConfiguredShop == ProductionShop &&
+                !site.StartsWith("site-2024-api-dev", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public bool IsMarketsProvisioningWriteAllowed() =>
+            IsConfiguredShopAuthorized() && AllowMarketDrivenShippingCollectionSourceWrites &&
+            (ConfiguredShop == DevelopmentShop
+                ? IsAsyncShippingStoreAuthorized()
+                : AllowProductionMarketsProvisioningWrites);
+
+
         // OFF by default. This does not create Markets rates or migrate Shopify
         // settings. Enable only after a separate Markets test-store validation.
         public bool AllowMarketDrivenShippingPublishing { get; set; } = false;
@@ -62,6 +87,25 @@ namespace Site_2024.Web.Api.Models
                        StringComparison.OrdinalIgnoreCase)
                 || AllowProductionAsyncShipping;
         }
+        // Independent, OFF-by-default Shopify product deletion gate.
+        // DEV must use its isolated Shopify store. Production requires a separate opt-in.
+        public bool AllowInventoryCleanupShopifyDeleteWrites { get; set; } = false;
+        public string InventoryCleanupAuthorizedShopDomain { get; set; } =
+            "gr-sons-shipping-dev.myshopify.com";
+        public bool AllowProductionInventoryCleanupShopifyDeletes { get; set; } = false;
+
+        public bool IsInventoryCleanupShopAllowed(string actualShopDomain)
+        {
+            string configured = (ShopDomain ?? "").Trim().ToLowerInvariant();
+            string authorized = (InventoryCleanupAuthorizedShopDomain ?? "").Trim().ToLowerInvariant();
+            string actual = (actualShopDomain ?? "").Trim().ToLowerInvariant();
+            return AllowInventoryCleanupShopifyDeleteWrites
+                && configured.EndsWith(".myshopify.com", StringComparison.Ordinal)
+                && configured == authorized && actual == configured
+                && (actual == "gr-sons-shipping-dev.myshopify.com"
+                    || AllowProductionInventoryCleanupShopifyDeletes);
+        }
+
         public string RedirectUri { get; set; } = string.Empty;
         public string DefaultVendor { get; set; } = "GR&Sons";
         public string DefaultProductType { get; set; } = "Used Auto Part";
