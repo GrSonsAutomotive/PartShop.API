@@ -35,8 +35,10 @@ namespace Site_2024.Web.Api.Services
                     "At least one checkout item is required.");
             }
 
-            string shopBaseUrl =
-                NormalizeShopDomain(_shopifySettings.ShopDomain);
+            if (!_shopifySettings.IsConfiguredShopAuthorized())
+                throw new InvalidOperationException(
+                    "DEV Shopify checkout is disabled or production access is not explicitly authorized.");
+            string shopBaseUrl = $"https://{_shopifySettings.ConfiguredShop}";
 
             List<ShopifyCheckoutLineItemResult> lineItems = new();
             List<string> errors = new();

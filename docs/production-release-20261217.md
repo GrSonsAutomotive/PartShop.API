@@ -1,0 +1,14 @@
+# Production release — 2026-12-17
+Candidate integrates current DEV and production histories. Retains production workflows and configuration; excludes one-off DEV Shopify rehearsal/duplicate identity controllers.
+
+## Order of operations
+1. Confirm Azure SQL production backup/PITR and restore plan. Export the live policy/market baseline. Run database/release/20261217_00_ProductionPreflight_READ_ONLY.sql.
+2. Apply database/release/20261217_01_ProductionUpgrade.sql in Site_2024, standalone. It wraps additive DDL in a transaction, checks inventory and policy counts, and refuses any other DB. Existing unavailable listings begin their conservative 90-day cleanup clock at migration time. No parts, photos, policies or Shopify products are deleted by installation. Check new procedure and table permissions using the API principal.
+3. Verify the production API configuration points to Site_2024 and Shopify bx7ns0-2i.myshopify.com. Add ShopifySettings__AllowProductionStoreAccess=true ONLY on production API. Keep ShopifySettings__AllowProductionMarketsProvisioningWrites=false and ShopifySettings__AllowProductionInventoryCleanupShopifyDeletes=false until canary tests. Do not change currently working publishing, async queue, webhook, SMTP or Shopify credentials. DEV must retain default false for production access.
+4. Confirm candidate CI (build, fake-network store isolation, Markets payload tests, loopback SMTP, HTTP route and authorization tests). Merge/deploy API first, then React. Production API host must remain https://api.grsonsautomotive.com.
+5. Smoke-test browsing, checkout without payment, admin login, existing publishing and read-only shipping diagnostics. Verify exact actual production shop and scopes. No DEV IDs or test policies copied.
+6. Enable ShopifySettings__AllowProductionMarketsProvisioningWrites=true only after preflight confirms correct shop/markets, US/international names, rates, locations, and collection-source write permission. Test one unused uniquely named profile, then coordinated retirement. Keep legacy shared profiles protected.
+7. Inventory cleanup Shopify product deletion stays disabled until canary review and explicit production authorization; set its authorized shop to the verified production shop before enabling both independent cleanup write flags. Do not delete live listings as a smoke test. 
+8. Verify customer offer receipt using an approved test recipient and business mailbox. No paid orders, live refunds, or real sales as tests.
+Rollback: preserve additive DB schema; revert API/React to the recorded pre-release heads if application regressions occur. Do not roll back by copying DEV data or restoring an old database over new orders. Reconcile any partial Shopify mutation instead of retrying blindly.
+Production pre-release API: 43fb2f4b314a5209f7f1e6e1e0a3a23490115dc4. DEV source: e89e6f65dd01de959da71fef65ca4090d752ee70.

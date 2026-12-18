@@ -1,0 +1,21 @@
+name: Validate Markets shipping provisioning
+on:
+  push:
+    branches: [dev]
+    paths:
+      - 'Site_2024/**'
+      - 'tests/MarketsShipping.Tests/**'
+      - '.github/workflows/validate-markets-shipping.yml'
+  pull_request:
+    branches: [dev]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet run --project tests/MarketsShipping.Tests/MarketsShipping.Tests.csproj --configuration Release

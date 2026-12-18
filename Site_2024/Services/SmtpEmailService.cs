@@ -525,7 +525,7 @@ namespace Site_2024.Web.Api.Services
             client.Credentials = new NetworkCredential(
                 _settings.SmtpUsername,
                 _settings.SmtpPassword);
-            client.Send(mail);
+            MailtrapSandboxPacer.Send(_settings.SmtpHost, () => client.Send(mail));
         }
 
         private static void ValidateReturnCustomerEmail(RefundRequest model)
@@ -555,6 +555,12 @@ namespace Site_2024.Web.Api.Services
             sb.AppendLine();
             sb.AppendLine($"Subject: {model.Subject}");
             sb.AppendLine($"Inquiry type: {model.InquiryType}");
+            if (model.InquiryType == "offer" && model.OfferAmount.HasValue && part != null)
+            {
+                sb.AppendLine($"Listed unit price: USD {part.Price:F2}");
+                sb.AppendLine($"Your offer (one unit): USD {model.OfferAmount.Value:F2}");
+                sb.AppendLine("This offer is not an accepted sale or reservation. Shipping and taxes are not included.");
+            }
 
             if (part != null)
             {
@@ -987,6 +993,7 @@ namespace Site_2024.Web.Api.Services
                 "returns" => _settings.ReturnsEmail,
                 "shipping" => _settings.ShippingEmail,
                 "wholesale" => _settings.SalesEmail,
+                "offer" => _settings.SalesEmail,
                 "website" => _settings.SupportEmail,
                 _ => _settings.GeneralEmail
             };
@@ -1011,6 +1018,12 @@ namespace Site_2024.Web.Api.Services
             sb.AppendLine("New Contact Form Submission");
             sb.AppendLine("----------------------------------------");
             sb.AppendLine($"Inquiry Type: {model.InquiryType}");
+            if (model.InquiryType == "offer" && model.OfferAmount.HasValue && part != null)
+            {
+                sb.AppendLine($"Listed unit price: USD {part.Price:F2}");
+                sb.AppendLine($"Customer offer (one unit): USD {model.OfferAmount.Value:F2}");
+                sb.AppendLine("Private offer only; shipping and tax not included. No stock reserved.");
+            }
             sb.AppendLine($"Name: {model.Name}");
             sb.AppendLine($"Email: {model.Email}");
             sb.AppendLine($"Phone: {(string.IsNullOrWhiteSpace(model.Phone) ? "Not provided" : model.Phone)}");

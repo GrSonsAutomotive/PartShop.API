@@ -58,8 +58,20 @@ namespace Site_2024.Web.Api.Controllers
                     }
                 }
 
+                bool isOffer = string.Equals(model.InquiryType?.Trim(), "offer", StringComparison.OrdinalIgnoreCase);
+                if (isOffer)
+                {
+                    model.InquiryType = "offer";
+                    if (part == null || part.Quantity <= 0 || !string.Equals(part.Available?.Status, "Available", StringComparison.OrdinalIgnoreCase))
+                        return BadRequest(new ErrorResponse("Choose an available, in-stock part to make an offer."));
+                    if (!model.OfferAmount.HasValue || model.OfferAmount.Value <= 0m || model.OfferAmount.Value > 999999999.99m || decimal.Round(model.OfferAmount.Value, 2) != model.OfferAmount.Value)
+                        return BadRequest(new ErrorResponse("Enter a positive USD offer with at most two decimal places."));
+                }
+                else if (model.OfferAmount.HasValue)
+                    return BadRequest(new ErrorResponse("An offer amount requires the offer inquiry type."));
+
                 string requestOrigin =
-                    Request.Headers.Origin.FirstOrDefault();
+                    isOffer ? null : Request.Headers.Origin.FirstOrDefault();
                 string submissionId =
                     model.ClientSubmissionId.Value.ToString("N");
                 string businessRecipient =
