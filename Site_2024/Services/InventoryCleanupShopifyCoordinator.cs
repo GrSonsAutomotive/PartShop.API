@@ -122,7 +122,8 @@ WHERE p.id=@PartId;", connection);
     }
 
     private static async Task ExecAsync(SqlConnection connection, string procedure,
-        int partId, long productId, string shopDomain, int? userId = null)
+        int partId, long productId, string shopDomain, int? userId = null,
+        bool externalSaleOverride = false)
     {
         await using var command = new SqlCommand(procedure, connection) {
             CommandType = CommandType.StoredProcedure, CommandTimeout = 90
@@ -131,7 +132,10 @@ WHERE p.id=@PartId;", connection);
         command.Parameters.Add("@ShopDomain", SqlDbType.NVarChar, 255).Value = shopDomain;
         command.Parameters.Add("@ShopifyProductId", SqlDbType.BigInt).Value = productId;
         if (userId.HasValue)
+        {
             command.Parameters.Add("@UserId", SqlDbType.Int).Value = userId.Value;
+            command.Parameters.Add("@ExternalSaleOverride", SqlDbType.Bit).Value = externalSaleOverride;
+        }
         await command.ExecuteNonQueryAsync();
     }
 
@@ -156,7 +160,7 @@ WHERE p.id=@PartId;", connection);
         }
     }
 
-    public async Task<DeleteResult> DeleteAsync(int partId, int adminUserId)
+    public async Task<DeleteResult> DeleteAsync(int partId, int adminUserId, bool externalSaleOverride = false)
     {
         // Explicit gate and connected-identity read are required for EACH request.
         string actual = await CheckStoreAsync();
@@ -195,13 +199,13 @@ SELECT @r;", connection);
             // All local eligibility rules are rechecked under a SQL UPDLOCK
             // before persisting the operation, and again during finalization.
             await ExecAsync(connection, "dbo.InventoryCleanupShopify_Begin",
-                partId, productId, actual, adminUserId);
+                partId, productId, actual, adminUserId, externalSaleOverride);
 
             part = await ReadLinkAsync(connection, partId);
             if (part?.OperationState == "ShopifyDeleted")
             {
                 await ExecAsync(connection, "dbo.InventoryCleanupShopify_Finalize",
-                    partId, productId, actual, adminUserId);
+                    partId, productId, actual, adminUserId, externalSaleOverride);
                 return new(true, "Shopify deletion was previously confirmed; local cleanup completed.");
             }
 
@@ -252,7 +256,7 @@ SELECT @r;", connection);
             try
             {
                 await ExecAsync(connection, "dbo.InventoryCleanupShopify_Finalize",
-                    partId, productId, actual, adminUserId);
+                    partId, productId, actual, adminUserId, externalSaleOverride);
                 return new(true, "Shopify product and local listing were deleted. Photo cleanup is queued.");
             }
             catch (Exception ex)
