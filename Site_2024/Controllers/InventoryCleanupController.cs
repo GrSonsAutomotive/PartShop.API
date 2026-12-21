@@ -140,7 +140,8 @@ OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;";
     private async Task<(bool Found, bool CanDelete, string Reason,
                         DateTime LastModified, int DaysSinceModified,
                         DateTime? UnavailableSince, int DaysUnavailable,
-                        bool ShopifyLinked, bool HasHistory)> GetEligibilityAsync(int id)
+                        bool ShopifyLinked, bool HasHistory, bool HasDiscount,
+                        bool ExternalSaleRecorded, string Status)> GetEligibilityAsync(int id)
     {
         const string sql = @"
 SELECT p.datemodified, a.status,
@@ -158,7 +159,9 @@ SELECT p.datemodified, a.status,
  CASE WHEN EXISTS (SELECT 1 FROM dbo.AdminDiscountCodes WHERE PartId=p.id)
       THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS HasDiscount,
  DATEDIFF(DAY,p.datemodified,SYSUTCDATETIME()) AS DaysSinceModified,
- p.UnavailableSinceUtc, DATEDIFF(DAY,p.UnavailableSinceUtc,SYSUTCDATETIME()) AS DaysUnavailable
+ p.UnavailableSinceUtc, DATEDIFF(DAY,p.UnavailableSinceUtc,SYSUTCDATETIME()) AS DaysUnavailable,
+ CASE WHEN EXISTS(SELECT 1 FROM dbo.InventoryCleanupExternalSales x WHERE x.PartId=p.id)
+      THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS ExternalSaleRecorded
 FROM dbo.Parts p JOIN dbo.Available a ON a.id=p.availableId
 WHERE p.id=@PartId;";
         await using var connection = new SqlConnection(_connectionString);
@@ -167,7 +170,7 @@ WHERE p.id=@PartId;";
         command.Parameters.Add("@PartId", SqlDbType.Int).Value = id;
         await using var reader = await command.ExecuteReaderAsync();
         if (!await reader.ReadAsync())
-            return (false, false, "Part not found.", default, 0, null, 0, false, false);
+            return (false, false, "Part not found.", default, 0, null, 0, false, false, false, false, "");
         var date = reader.GetDateTime(0);
         var status = reader.GetString(1);
         var linked = reader.GetBoolean(2);
@@ -176,17 +179,22 @@ WHERE p.id=@PartId;";
         var days = reader.GetInt32(5);
         DateTime? unavailableSince = reader.IsDBNull(6) ? null : reader.GetDateTime(6);
         var daysUnavailable = reader.IsDBNull(7) ? 0 : reader.GetInt32(7);
+        var externalSold = reader.GetBoolean(8);
 
-        var reason = !string.Equals(status.Trim(), "Unavailable", StringComparison.OrdinalIgnoreCase)
-            ? "Only unavailable parts can be deleted."
-            : unavailableSince == null || unavailableSince > DateTime.UtcNow.AddDays(-MinimumDeletionAgeDays)
-            ? $"Must remain unavailable for at least {MinimumDeletionAgeDays} days."
-            : history
-            ? "Sales or return history exists. Preserve this listing for accounting and refunds."
+        var reason = history
+            ? "Shopify order or return history exists; do not permanently delete."
             : discount
-            ? "A discount references this listing. Resolve the discount first."
+            ? "A discount references this listing; resolve it first."
+            : !string.Equals(status.Trim(), "Unavailable", StringComparison.OrdinalIgnoreCase)
+            ? "Mark the part as sold outside the website or change its availability first."
+            : !externalSold &&
+              (unavailableSince == null ||
+               unavailableSince > DateTime.UtcNow.AddDays(-MinimumDeletionAgeDays))
+            ? $"Must remain unavailable for at least {MinimumDeletionAgeDays} days, unless an external sale is confirmed."
             : "";
-        return (true, reason.Length == 0, reason, date, days, unavailableSince, daysUnavailable, linked, history);
+        return (true, reason.Length == 0, reason, date, days,
+                unavailableSince, daysUnavailable, linked, history, discount,
+                externalSold, status);
     }
 
     [HttpGet("{id:int}/preview")]
@@ -220,11 +228,19 @@ WHERE p.id=@PartId;";
                 reason = "Could not verify the connected Shopify store and exact product. Deletion blocked.";
             }
         }
+        bool canRecordExternalSale =
+            !item.HasHistory && !item.HasDiscount && !item.ExternalSaleRecorded &&
+            (string.Equals(item.Status.Trim(), "available", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(item.Status.Trim(), "unavailable", StringComparison.OrdinalIgnoreCase)) &&
+            !(_shippingSettings.AsyncShippingJobsSchemaReady && await _shippingJobs.HasOpenAsync(id));
         return Ok(new { item = new {
             partId = id, canDelete, reason,
             item.LastModified, item.DaysSinceModified,
             item.UnavailableSince, item.DaysUnavailable,
-            item.ShopifyLinked, item.HasHistory,
+            item.ShopifyLinked, item.HasHistory, item.HasDiscount,
+            item.ExternalSaleRecorded,
+            currentStatus = item.Status,
+            canRecordExternalSale,
             shopify,
             minimumDeletionAgeDays = MinimumDeletionAgeDays
         } });
@@ -251,7 +267,7 @@ WHERE p.id=@PartId;";
             // operation, and invokes SQL-atomic finalization after success.
             try
             {
-                var outcome = await _shopifyCleanup.DeleteAsync(id, user.Id);
+                var outcome = await _shopifyCleanup.DeleteAsync(id, user.Id, check.ExternalSaleRecorded);
                 if (!outcome.Deleted)
                     return Conflict(new { message = outcome.Message, retryable = true });
                 _logger.LogWarning("Coordinated Shopify cleanup completed: PartId {PartId}", id);
@@ -283,6 +299,7 @@ WHERE p.id=@PartId;";
                 command.Parameters.Add("@PartId", SqlDbType.Int).Value = id;
                 command.Parameters.Add("@DeletedByUserId", SqlDbType.Int).Value = user.Id;
                 command.Parameters.Add("@MinimumAgeDays", SqlDbType.Int).Value = MinimumDeletionAgeDays;
+                command.Parameters.Add("@ExternalSaleOverride", SqlDbType.Bit).Value = check.ExternalSaleRecorded;
                 await command.ExecuteNonQueryAsync();
                 _logger.LogWarning("Inventory cleanup: Admin {UserId} deleted PartId {PartId}", user.Id, id);
             }
