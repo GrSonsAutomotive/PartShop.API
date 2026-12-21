@@ -13,6 +13,7 @@ BEGIN
         PartName nvarchar(128) NOT NULL,
         PartNumber nvarchar(128) NULL,
         ShopifyProductId bigint NULL,
+        VerifiedShopDomain nvarchar(255) NULL,
         PriorAvailableId int NOT NULL,
         PriorQuantity int NOT NULL,
         ReportedSoldOnUtc datetime2(0) NULL,
@@ -33,6 +34,7 @@ CREATE OR ALTER PROCEDURE dbo.InventoryCleanup_RecordExternalSale
     @PartId int,
     @AdminUserId int,
     @ExpectedShopifyProductId bigint = NULL,
+    @VerifiedShopDomain nvarchar(255) = NULL,
     @Reason nvarchar(2000),
     @ReportedSoldOnUtc datetime2(0) = NULL
 AS
@@ -84,6 +86,8 @@ BEGIN
             THROW 51205, 'Shopify linkage changed; refresh and retry.', 1;
         IF (@ProductId IS NULL AND (@VariantId IS NOT NULL OR @InventoryId IS NOT NULL))
             THROW 51206, 'Incomplete Shopify linkage requires manual repair.', 1;
+        IF @ProductId IS NOT NULL AND NULLIF(LTRIM(RTRIM(COALESCE(@VerifiedShopDomain,N''))),N'') IS NULL
+            THROW 51213, 'Verified Shopify store identity is required.', 1;
         IF @OrderId IS NOT NULL OR @SoldOnUtc IS NOT NULL
             THROW 51207, 'Recorded Shopify sale exists; keep transaction history.', 1;
         IF EXISTS(SELECT 1 FROM dbo.PartSales WHERE PartId=@PartId)
@@ -102,10 +106,10 @@ BEGIN
             THROW 51211, 'This part has already been marked sold externally.', 1;
 
         INSERT dbo.InventoryCleanupExternalSales
-           (PartId,PartName,PartNumber,ShopifyProductId,PriorAvailableId,
+           (PartId,PartName,PartNumber,ShopifyProductId,VerifiedShopDomain,PriorAvailableId,
             PriorQuantity,ReportedSoldOnUtc,Reason,ConfirmedByUserId)
         VALUES
-           (@PartId,@Name,@PartNumber,@ProductId,@AvailableId,
+           (@PartId,@Name,@PartNumber,@ProductId,@VerifiedShopDomain,@AvailableId,
             @CurrentQuantity,@ReportedSoldOnUtc,LTRIM(RTRIM(@Reason)),@AdminUserId);
 
         UPDATE dbo.Parts
