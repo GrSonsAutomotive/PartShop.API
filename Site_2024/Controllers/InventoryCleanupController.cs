@@ -279,6 +279,7 @@ WHERE p.id=@PartId;";
             (part.ShopifyVariantId != null || part.ShopifyInventoryItemId != null))
             return Conflict(new { message = "Incomplete Shopify linkage requires manual repair." });
 
+        string? verifiedShopDomain = null;
         if (part.ShopifyProductId is long productId)
         {
             try
@@ -289,6 +290,7 @@ WHERE p.id=@PartId;";
                 string actual = await _shopifyAdmin.GetConnectedShopDomainAsync();
                 if (!_shippingSettings.IsInventoryCleanupShopAllowed(actual))
                     return Conflict(new { message = "Connected Shopify store is not authorized for cleanup." });
+                verifiedShopDomain = actual;
 
                 var snapshot = await _shopifyAdmin.GetCleanupProductSnapshotAsync(productId);
                 if (snapshot.Exists)
@@ -334,6 +336,8 @@ WHERE p.id=@PartId;";
             command.Parameters.Add("@AdminUserId", SqlDbType.Int).Value = user.Id;
             command.Parameters.Add("@ExpectedShopifyProductId", SqlDbType.BigInt).Value =
                 (object?)part.ShopifyProductId ?? DBNull.Value;
+            command.Parameters.Add("@VerifiedShopDomain", SqlDbType.NVarChar, 255).Value =
+                (object?)verifiedShopDomain ?? DBNull.Value;
             command.Parameters.Add("@Reason", SqlDbType.NVarChar, 2000).Value =
                 confirmation.Reason.Trim();
             command.Parameters.Add("@ReportedSoldOnUtc", SqlDbType.DateTime2).Value =
