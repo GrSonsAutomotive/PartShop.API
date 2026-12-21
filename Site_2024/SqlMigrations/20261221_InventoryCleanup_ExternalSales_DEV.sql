@@ -26,6 +26,9 @@ BEGIN
     );
 END;
 GO
+IF COL_LENGTH(N'dbo.InventoryCleanupExternalSales', N'VerifiedShopDomain') IS NULL
+    ALTER TABLE dbo.InventoryCleanupExternalSales ADD VerifiedShopDomain nvarchar(255) NULL;
+GO
 
 -- Record an externally sold part ONLY after Shopify has been separately
 -- verified to be DRAFT or absent. This SQL procedure deliberately does not
