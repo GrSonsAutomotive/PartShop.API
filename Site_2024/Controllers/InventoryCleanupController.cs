@@ -246,6 +246,116 @@ WHERE p.id=@PartId;";
         } });
     }
 
+
+    // Separate, audited manual-sale path. This never manufactures a Shopify order.
+    // Only AdminHigh can submit, and every call requires exact ID + explanation.
+    [HttpPost("{id:int}/external-sale")]
+    public async Task<IActionResult> RecordExternalSale(int id, [FromBody] ExternalSaleConfirmation? confirmation)
+    {
+        if (id <= 0 || confirmation?.ConfirmPartId != id ||
+            confirmation.AcknowledgeSoldOutsideWebsite != true ||
+            string.IsNullOrWhiteSpace(confirmation.Reason) ||
+            confirmation.Reason.Trim().Length < 10 ||
+            confirmation.Reason.Length > 2000 ||
+            confirmation.ReportedSoldOnUtc > DateTime.UtcNow)
+            return BadRequest(new { message =
+                "Confirm the exact Part ID, acknowledge an outside sale, and enter a reason of at least 10 characters." });
+
+        var user = _authentication.GetCurrentUser();
+        if (user == null) return Unauthorized();
+        var current = await GetEligibilityAsync(id);
+        if (!current.Found) return NotFound(new { message = "Part not found." });
+        if (current.HasHistory || current.HasDiscount || current.ExternalSaleRecorded)
+            return Conflict(new { message = "Recorded order, return, discount, or prior manual sale prevents this action." });
+        if (!string.Equals(current.Status.Trim(), "available", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(current.Status.Trim(), "unavailable", StringComparison.OrdinalIgnoreCase))
+            return Conflict(new { message = "Part must be Available or Unavailable." });
+        if (_shippingSettings.AsyncShippingJobsSchemaReady && await _shippingJobs.HasOpenAsync(id))
+            return Conflict(new { message = "A shipping reassignment is still open." });
+
+        var part = _parts.GetPartById(id);
+        if (part == null) return NotFound(new { message = "Part not found." });
+        if (part.ShopifyProductId == null &&
+            (part.ShopifyVariantId != null || part.ShopifyInventoryItemId != null))
+            return Conflict(new { message = "Incomplete Shopify linkage requires manual repair." });
+
+        if (part.ShopifyProductId is long productId)
+        {
+            try
+            {
+                // Same independent store gate as coordinated Shopify deletion.
+                if (!_shippingSettings.AllowInventoryCleanupShopifyDeleteWrites)
+                    return Conflict(new { message = "Shopify inventory cleanup writes are disabled." });
+                string actual = await _shopifyAdmin.GetConnectedShopDomainAsync();
+                if (!_shippingSettings.IsInventoryCleanupShopAllowed(actual))
+                    return Conflict(new { message = "Connected Shopify store is not authorized for cleanup." });
+
+                var snapshot = await _shopifyAdmin.GetCleanupProductSnapshotAsync(productId);
+                if (snapshot.Exists)
+                {
+                    if (snapshot.ProductGid != $"gid://shopify/Product/{productId}" ||
+                        !snapshot.Tags.Contains("Site_2024", StringComparer.OrdinalIgnoreCase) ||
+                        !snapshot.Tags.Contains($"SitePartId_{id}", StringComparer.OrdinalIgnoreCase))
+                        return Conflict(new { message = "Shopify product identity/ownership does not match this part." });
+
+                    if (!string.Equals(snapshot.Status, "DRAFT", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.Equals(snapshot.Status, "ACTIVE", StringComparison.OrdinalIgnoreCase))
+                            return Conflict(new { message = "Unsupported Shopify status; review the listing manually." });
+
+                        // Always stop Shopify checkout before local availability is changed.
+                        await _shopifyAdmin.UnpublishProductForPartAsync(part);
+                        snapshot = await _shopifyAdmin.GetCleanupProductSnapshotAsync(productId);
+                        if (!snapshot.Exists ||
+                            snapshot.ProductGid != $"gid://shopify/Product/{productId}" ||
+                            !snapshot.Tags.Contains("Site_2024", StringComparer.OrdinalIgnoreCase) ||
+                            !snapshot.Tags.Contains($"SitePartId_{id}", StringComparer.OrdinalIgnoreCase) ||
+                            !string.Equals(snapshot.Status, "DRAFT", StringComparison.OrdinalIgnoreCase))
+                            return Conflict(new { message = "Shopify could not be verified DRAFT; SQL was not changed." });
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Manual sale Shopify preflight failed for PartId {PartId}", id);
+                return StatusCode(502, new { message =
+                    "Unable to verify/unpublish the Shopify product. The local record was not marked sold." });
+            }
+        }
+
+        try
+        {
+            await using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync();
+            await using var command = new SqlCommand("dbo.InventoryCleanup_RecordExternalSale", connection) {
+                CommandType = CommandType.StoredProcedure
+            };
+            command.Parameters.Add("@PartId", SqlDbType.Int).Value = id;
+            command.Parameters.Add("@AdminUserId", SqlDbType.Int).Value = user.Id;
+            command.Parameters.Add("@ExpectedShopifyProductId", SqlDbType.BigInt).Value =
+                (object?)part.ShopifyProductId ?? DBNull.Value;
+            command.Parameters.Add("@Reason", SqlDbType.NVarChar, 2000).Value =
+                confirmation.Reason.Trim();
+            command.Parameters.Add("@ReportedSoldOnUtc", SqlDbType.DateTime2).Value =
+                (object?)confirmation.ReportedSoldOnUtc ?? DBNull.Value;
+            await command.ExecuteNonQueryAsync();
+            _logger.LogWarning("Admin {AdminId} confirmed outside sale for PartId {PartId}", user.Id, id);
+            return Ok(new { item = new { partId = id, status = "Unavailable",
+                externalSaleRecorded = true,
+                message = "Outside sale recorded. Part is unavailable and can now be reviewed for permanent cleanup." } });
+        }
+        catch (SqlException ex) when (ex.Number >= 51001 && ex.Number <= 51299)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Unable to record external sale for PartId {PartId}", id);
+            return StatusCode(500, new { message =
+                "Unable to record the external sale. Recheck Shopify DRAFT status before retrying." });
+        }
+    }
+
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> Delete(int id, [FromBody] DeleteConfirmation? confirmation)
     {
