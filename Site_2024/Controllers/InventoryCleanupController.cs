@@ -27,6 +27,8 @@ public sealed class InventoryCleanupController : ControllerBase
     private readonly ShopifyShippingJobStore _shippingJobs;
     private readonly ShopifySettings _shippingSettings;
     private readonly InventoryCleanupShopifyCoordinator _shopifyCleanup;
+    private readonly IPartService _parts;
+    private readonly IShopifyAdminService _shopifyAdmin;
 
     public InventoryCleanupController(
         IConfiguration configuration,
@@ -35,7 +37,9 @@ public sealed class InventoryCleanupController : ControllerBase
         IAuthenticationService<IUserAuthData> authentication,
         ShopifyShippingJobStore shippingJobs,
         IOptions<ShopifySettings> shippingSettings,
-        InventoryCleanupShopifyCoordinator shopifyCleanup)
+        InventoryCleanupShopifyCoordinator shopifyCleanup,
+        IPartService parts,
+        IShopifyAdminService shopifyAdmin)
     {
         _configuration = configuration;
         _environment = environment;
@@ -44,6 +48,8 @@ public sealed class InventoryCleanupController : ControllerBase
         _shippingJobs = shippingJobs;
         _shippingSettings = shippingSettings.Value;
         _shopifyCleanup = shopifyCleanup;
+        _parts = parts;
+        _shopifyAdmin = shopifyAdmin;
         _connectionString = configuration.GetConnectionString("connMSSQL")
             ?? throw new InvalidOperationException("Missing connMSSQL database connection.");
     }
@@ -53,15 +59,26 @@ public sealed class InventoryCleanupController : ControllerBase
         public int ConfirmPartId { get; set; }
     }
 
+    public sealed class ExternalSaleConfirmation
+    {
+        public int ConfirmPartId { get; set; }
+        public bool AcknowledgeSoldOutsideWebsite { get; set; }
+        public string? Reason { get; set; }
+        public DateTime? ReportedSoldOnUtc { get; set; }
+    }
+
     [HttpGet]
     public async Task<IActionResult> Search(
         [FromQuery] string? query = null,
-        [FromQuery] int olderThanDays = 90,
+        [FromQuery] int olderThanDays = 0,
+        [FromQuery] string status = "all",
         [FromQuery] int pageIndex = 0,
         [FromQuery] int pageSize = 20)
     {
-        if (olderThanDays < 1 || olderThanDays > 3650 || pageIndex < 0 ||
-            pageSize < 1 || pageSize > 100 || query?.Length > 200)
+        status = (status ?? "all").Trim().ToLowerInvariant();
+        if (olderThanDays < 0 || olderThanDays > 3650 || pageIndex < 0 ||
+            pageSize < 1 || pageSize > 100 || query?.Length > 200 ||
+            (status != "all" && status != "available" && status != "unavailable"))
             return BadRequest(new { message = "Invalid search options." });
 
         const string sql = @"
@@ -72,11 +89,16 @@ SELECT p.id, p.name, p.partnumber, p.datemodified,
             ELSE CAST(0 AS bit) END AS ShopifyLinked,
        COUNT(1) OVER() AS TotalCount,
        DATEDIFF(DAY, p.datemodified, SYSUTCDATETIME()) AS DaysSinceModified,
-       p.UnavailableSinceUtc, DATEDIFF(DAY, p.UnavailableSinceUtc, SYSUTCDATETIME()) AS DaysUnavailable
+       p.UnavailableSinceUtc, DATEDIFF(DAY, p.UnavailableSinceUtc, SYSUTCDATETIME()) AS DaysUnavailable,
+       a.status AS CurrentStatus,
+       CASE WHEN EXISTS(SELECT 1 FROM dbo.InventoryCleanupExternalSales x WHERE x.PartId=p.id)
+            THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS ExternalSaleRecorded
 FROM dbo.Parts p
 JOIN dbo.Available a ON a.id=p.availableId
-WHERE LOWER(LTRIM(RTRIM(a.status)))=N'unavailable'
-  AND p.UnavailableSinceUtc<=DATEADD(DAY,-@OlderThanDays,SYSUTCDATETIME())
+WHERE (@Status=N'all' OR LOWER(LTRIM(RTRIM(a.status)))=@Status)
+  AND (@OlderThanDays=0 OR (
+       LOWER(LTRIM(RTRIM(a.status)))=N'unavailable'
+       AND p.UnavailableSinceUtc<=DATEADD(DAY,-@OlderThanDays,SYSUTCDATETIME())))
   AND (@Query=N'' OR p.name LIKE N'%'+@Query+N'%'
                      OR p.partnumber LIKE N'%'+@Query+N'%'
                      OR CONVERT(nvarchar(20),p.id)=@Query)
@@ -89,6 +111,7 @@ OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;";
         await connection.OpenAsync();
         await using var command = new SqlCommand(sql, connection);
         command.Parameters.Add("@OlderThanDays", SqlDbType.Int).Value = olderThanDays;
+        command.Parameters.Add("@Status", SqlDbType.NVarChar, 20).Value = status;
         command.Parameters.Add("@Offset", SqlDbType.Int).Value = pageIndex * pageSize;
         command.Parameters.Add("@PageSize", SqlDbType.Int).Value = pageSize;
         command.Parameters.Add("@Query", SqlDbType.NVarChar, 200).Value = (query ?? "").Trim();
@@ -105,7 +128,9 @@ OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;";
                 shopifyLinked = reader.GetBoolean(5),
                 daysSinceModified = reader.GetInt32(7),
                 unavailableSince = reader.IsDBNull(8) ? (DateTime?)null : reader.GetDateTime(8),
-                daysUnavailable = reader.IsDBNull(9) ? (int?)null : reader.GetInt32(9)
+                daysUnavailable = reader.IsDBNull(9) ? (int?)null : reader.GetInt32(9),
+                status = reader.GetString(10),
+                externalSaleRecorded = reader.GetBoolean(11)
             });
         }
         return Ok(new { item = new { rows, totalCount = count, pageIndex, pageSize,
@@ -115,7 +140,8 @@ OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;";
     private async Task<(bool Found, bool CanDelete, string Reason,
                         DateTime LastModified, int DaysSinceModified,
                         DateTime? UnavailableSince, int DaysUnavailable,
-                        bool ShopifyLinked, bool HasHistory)> GetEligibilityAsync(int id)
+                        bool ShopifyLinked, bool HasHistory, bool HasDiscount,
+                        bool ExternalSaleRecorded, string Status)> GetEligibilityAsync(int id)
     {
         const string sql = @"
 SELECT p.datemodified, a.status,
@@ -133,7 +159,9 @@ SELECT p.datemodified, a.status,
  CASE WHEN EXISTS (SELECT 1 FROM dbo.AdminDiscountCodes WHERE PartId=p.id)
       THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS HasDiscount,
  DATEDIFF(DAY,p.datemodified,SYSUTCDATETIME()) AS DaysSinceModified,
- p.UnavailableSinceUtc, DATEDIFF(DAY,p.UnavailableSinceUtc,SYSUTCDATETIME()) AS DaysUnavailable
+ p.UnavailableSinceUtc, DATEDIFF(DAY,p.UnavailableSinceUtc,SYSUTCDATETIME()) AS DaysUnavailable,
+ CASE WHEN EXISTS(SELECT 1 FROM dbo.InventoryCleanupExternalSales x WHERE x.PartId=p.id)
+      THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS ExternalSaleRecorded
 FROM dbo.Parts p JOIN dbo.Available a ON a.id=p.availableId
 WHERE p.id=@PartId;";
         await using var connection = new SqlConnection(_connectionString);
@@ -142,7 +170,7 @@ WHERE p.id=@PartId;";
         command.Parameters.Add("@PartId", SqlDbType.Int).Value = id;
         await using var reader = await command.ExecuteReaderAsync();
         if (!await reader.ReadAsync())
-            return (false, false, "Part not found.", default, 0, null, 0, false, false);
+            return (false, false, "Part not found.", default, 0, null, 0, false, false, false, false, "");
         var date = reader.GetDateTime(0);
         var status = reader.GetString(1);
         var linked = reader.GetBoolean(2);
@@ -151,17 +179,22 @@ WHERE p.id=@PartId;";
         var days = reader.GetInt32(5);
         DateTime? unavailableSince = reader.IsDBNull(6) ? null : reader.GetDateTime(6);
         var daysUnavailable = reader.IsDBNull(7) ? 0 : reader.GetInt32(7);
+        var externalSold = reader.GetBoolean(8);
 
-        var reason = !string.Equals(status.Trim(), "Unavailable", StringComparison.OrdinalIgnoreCase)
-            ? "Only unavailable parts can be deleted."
-            : unavailableSince == null || unavailableSince > DateTime.UtcNow.AddDays(-MinimumDeletionAgeDays)
-            ? $"Must remain unavailable for at least {MinimumDeletionAgeDays} days."
-            : history
-            ? "Sales or return history exists. Preserve this listing for accounting and refunds."
+        var reason = history
+            ? "Shopify order or return history exists; do not permanently delete."
             : discount
-            ? "A discount references this listing. Resolve the discount first."
+            ? "A discount references this listing; resolve it first."
+            : !string.Equals(status.Trim(), "Unavailable", StringComparison.OrdinalIgnoreCase)
+            ? "Mark the part as sold outside the website or change its availability first."
+            : !externalSold &&
+              (unavailableSince == null ||
+               unavailableSince > DateTime.UtcNow.AddDays(-MinimumDeletionAgeDays))
+            ? $"Must remain unavailable for at least {MinimumDeletionAgeDays} days, unless an external sale is confirmed."
             : "";
-        return (true, reason.Length == 0, reason, date, days, unavailableSince, daysUnavailable, linked, history);
+        return (true, reason.Length == 0, reason, date, days,
+                unavailableSince, daysUnavailable, linked, history, discount,
+                externalSold, status);
     }
 
     [HttpGet("{id:int}/preview")]
@@ -195,14 +228,136 @@ WHERE p.id=@PartId;";
                 reason = "Could not verify the connected Shopify store and exact product. Deletion blocked.";
             }
         }
+        bool canRecordExternalSale =
+            !item.HasHistory && !item.HasDiscount && !item.ExternalSaleRecorded &&
+            (string.Equals(item.Status.Trim(), "available", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(item.Status.Trim(), "unavailable", StringComparison.OrdinalIgnoreCase)) &&
+            !(_shippingSettings.AsyncShippingJobsSchemaReady && await _shippingJobs.HasOpenAsync(id));
         return Ok(new { item = new {
             partId = id, canDelete, reason,
             item.LastModified, item.DaysSinceModified,
             item.UnavailableSince, item.DaysUnavailable,
-            item.ShopifyLinked, item.HasHistory,
+            item.ShopifyLinked, item.HasHistory, item.HasDiscount,
+            item.ExternalSaleRecorded,
+            currentStatus = item.Status,
+            canRecordExternalSale,
             shopify,
             minimumDeletionAgeDays = MinimumDeletionAgeDays
         } });
+    }
+
+
+    // Separate, audited manual-sale path. This never manufactures a Shopify order.
+    // Only AdminHigh can submit, and every call requires exact ID + explanation.
+    [HttpPost("{id:int}/external-sale")]
+    public async Task<IActionResult> RecordExternalSale(int id, [FromBody] ExternalSaleConfirmation? confirmation)
+    {
+        if (id <= 0 || confirmation?.ConfirmPartId != id ||
+            confirmation.AcknowledgeSoldOutsideWebsite != true ||
+            string.IsNullOrWhiteSpace(confirmation.Reason) ||
+            confirmation.Reason.Trim().Length < 10 ||
+            confirmation.Reason.Length > 2000 ||
+            confirmation.ReportedSoldOnUtc > DateTime.UtcNow)
+            return BadRequest(new { message =
+                "Confirm the exact Part ID, acknowledge an outside sale, and enter a reason of at least 10 characters." });
+
+        var user = _authentication.GetCurrentUser();
+        if (user == null) return Unauthorized();
+        var current = await GetEligibilityAsync(id);
+        if (!current.Found) return NotFound(new { message = "Part not found." });
+        if (current.HasHistory || current.HasDiscount || current.ExternalSaleRecorded)
+            return Conflict(new { message = "Recorded order, return, discount, or prior manual sale prevents this action." });
+        if (!string.Equals(current.Status.Trim(), "available", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(current.Status.Trim(), "unavailable", StringComparison.OrdinalIgnoreCase))
+            return Conflict(new { message = "Part must be Available or Unavailable." });
+        if (_shippingSettings.AsyncShippingJobsSchemaReady && await _shippingJobs.HasOpenAsync(id))
+            return Conflict(new { message = "A shipping reassignment is still open." });
+
+        var part = _parts.GetPartById(id);
+        if (part == null) return NotFound(new { message = "Part not found." });
+        if (part.ShopifyProductId == null &&
+            (part.ShopifyVariantId != null || part.ShopifyInventoryItemId != null))
+            return Conflict(new { message = "Incomplete Shopify linkage requires manual repair." });
+
+        string? verifiedShopDomain = null;
+        if (part.ShopifyProductId is long productId)
+        {
+            try
+            {
+                // Same independent store gate as coordinated Shopify deletion.
+                if (!_shippingSettings.AllowInventoryCleanupShopifyDeleteWrites)
+                    return Conflict(new { message = "Shopify inventory cleanup writes are disabled." });
+                string actual = await _shopifyAdmin.GetConnectedShopDomainAsync();
+                if (!_shippingSettings.IsInventoryCleanupShopAllowed(actual))
+                    return Conflict(new { message = "Connected Shopify store is not authorized for cleanup." });
+                verifiedShopDomain = actual;
+
+                var snapshot = await _shopifyAdmin.GetCleanupProductSnapshotAsync(productId);
+                if (snapshot.Exists)
+                {
+                    if (snapshot.ProductGid != $"gid://shopify/Product/{productId}" ||
+                        !snapshot.Tags.Contains("Site_2024", StringComparer.OrdinalIgnoreCase) ||
+                        !snapshot.Tags.Contains($"SitePartId_{id}", StringComparer.OrdinalIgnoreCase))
+                        return Conflict(new { message = "Shopify product identity/ownership does not match this part." });
+
+                    if (!string.Equals(snapshot.Status, "DRAFT", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.Equals(snapshot.Status, "ACTIVE", StringComparison.OrdinalIgnoreCase))
+                            return Conflict(new { message = "Unsupported Shopify status; review the listing manually." });
+
+                        // Always stop Shopify checkout before local availability is changed.
+                        await _shopifyAdmin.UnpublishProductForPartAsync(part);
+                        snapshot = await _shopifyAdmin.GetCleanupProductSnapshotAsync(productId);
+                        if (!snapshot.Exists ||
+                            snapshot.ProductGid != $"gid://shopify/Product/{productId}" ||
+                            !snapshot.Tags.Contains("Site_2024", StringComparer.OrdinalIgnoreCase) ||
+                            !snapshot.Tags.Contains($"SitePartId_{id}", StringComparer.OrdinalIgnoreCase) ||
+                            !string.Equals(snapshot.Status, "DRAFT", StringComparison.OrdinalIgnoreCase))
+                            return Conflict(new { message = "Shopify could not be verified DRAFT; SQL was not changed." });
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Manual sale Shopify preflight failed for PartId {PartId}", id);
+                return StatusCode(502, new { message =
+                    "Unable to verify/unpublish the Shopify product. The local record was not marked sold." });
+            }
+        }
+
+        try
+        {
+            await using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync();
+            await using var command = new SqlCommand("dbo.InventoryCleanup_RecordExternalSale", connection) {
+                CommandType = CommandType.StoredProcedure
+            };
+            command.Parameters.Add("@PartId", SqlDbType.Int).Value = id;
+            command.Parameters.Add("@AdminUserId", SqlDbType.Int).Value = user.Id;
+            command.Parameters.Add("@ExpectedShopifyProductId", SqlDbType.BigInt).Value =
+                (object?)part.ShopifyProductId ?? DBNull.Value;
+            command.Parameters.Add("@VerifiedShopDomain", SqlDbType.NVarChar, 255).Value =
+                (object?)verifiedShopDomain ?? DBNull.Value;
+            command.Parameters.Add("@Reason", SqlDbType.NVarChar, 2000).Value =
+                confirmation.Reason.Trim();
+            command.Parameters.Add("@ReportedSoldOnUtc", SqlDbType.DateTime2).Value =
+                (object?)confirmation.ReportedSoldOnUtc ?? DBNull.Value;
+            await command.ExecuteNonQueryAsync();
+            _logger.LogWarning("Admin {AdminId} confirmed outside sale for PartId {PartId}", user.Id, id);
+            return Ok(new { item = new { partId = id, status = "Unavailable",
+                externalSaleRecorded = true,
+                message = "Outside sale recorded. Part is unavailable and can now be reviewed for permanent cleanup." } });
+        }
+        catch (SqlException ex) when (ex.Number >= 51001 && ex.Number <= 51299)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Unable to record external sale for PartId {PartId}", id);
+            return StatusCode(500, new { message =
+                "Unable to record the external sale. Recheck Shopify DRAFT status before retrying." });
+        }
     }
 
     [HttpDelete("{id:int}")]
@@ -226,7 +381,7 @@ WHERE p.id=@PartId;";
             // operation, and invokes SQL-atomic finalization after success.
             try
             {
-                var outcome = await _shopifyCleanup.DeleteAsync(id, user.Id);
+                var outcome = await _shopifyCleanup.DeleteAsync(id, user.Id, check.ExternalSaleRecorded);
                 if (!outcome.Deleted)
                     return Conflict(new { message = outcome.Message, retryable = true });
                 _logger.LogWarning("Coordinated Shopify cleanup completed: PartId {PartId}", id);
@@ -258,6 +413,7 @@ WHERE p.id=@PartId;";
                 command.Parameters.Add("@PartId", SqlDbType.Int).Value = id;
                 command.Parameters.Add("@DeletedByUserId", SqlDbType.Int).Value = user.Id;
                 command.Parameters.Add("@MinimumAgeDays", SqlDbType.Int).Value = MinimumDeletionAgeDays;
+                command.Parameters.Add("@ExternalSaleOverride", SqlDbType.Bit).Value = check.ExternalSaleRecorded;
                 await command.ExecuteNonQueryAsync();
                 _logger.LogWarning("Inventory cleanup: Admin {UserId} deleted PartId {PartId}", user.Id, id);
             }
