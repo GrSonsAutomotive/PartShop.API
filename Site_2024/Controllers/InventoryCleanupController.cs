@@ -27,6 +27,8 @@ public sealed class InventoryCleanupController : ControllerBase
     private readonly ShopifyShippingJobStore _shippingJobs;
     private readonly ShopifySettings _shippingSettings;
     private readonly InventoryCleanupShopifyCoordinator _shopifyCleanup;
+    private readonly IPartService _parts;
+    private readonly IShopifyAdminService _shopifyAdmin;
 
     public InventoryCleanupController(
         IConfiguration configuration,
@@ -35,7 +37,9 @@ public sealed class InventoryCleanupController : ControllerBase
         IAuthenticationService<IUserAuthData> authentication,
         ShopifyShippingJobStore shippingJobs,
         IOptions<ShopifySettings> shippingSettings,
-        InventoryCleanupShopifyCoordinator shopifyCleanup)
+        InventoryCleanupShopifyCoordinator shopifyCleanup,
+        IPartService parts,
+        IShopifyAdminService shopifyAdmin)
     {
         _configuration = configuration;
         _environment = environment;
@@ -44,6 +48,8 @@ public sealed class InventoryCleanupController : ControllerBase
         _shippingJobs = shippingJobs;
         _shippingSettings = shippingSettings.Value;
         _shopifyCleanup = shopifyCleanup;
+        _parts = parts;
+        _shopifyAdmin = shopifyAdmin;
         _connectionString = configuration.GetConnectionString("connMSSQL")
             ?? throw new InvalidOperationException("Missing connMSSQL database connection.");
     }
@@ -53,15 +59,26 @@ public sealed class InventoryCleanupController : ControllerBase
         public int ConfirmPartId { get; set; }
     }
 
+    public sealed class ExternalSaleConfirmation
+    {
+        public int ConfirmPartId { get; set; }
+        public bool AcknowledgeSoldOutsideWebsite { get; set; }
+        public string? Reason { get; set; }
+        public DateTime? ReportedSoldOnUtc { get; set; }
+    }
+
     [HttpGet]
     public async Task<IActionResult> Search(
         [FromQuery] string? query = null,
-        [FromQuery] int olderThanDays = 90,
+        [FromQuery] int olderThanDays = 0,
+        [FromQuery] string status = "all",
         [FromQuery] int pageIndex = 0,
         [FromQuery] int pageSize = 20)
     {
-        if (olderThanDays < 1 || olderThanDays > 3650 || pageIndex < 0 ||
-            pageSize < 1 || pageSize > 100 || query?.Length > 200)
+        status = (status ?? "all").Trim().ToLowerInvariant();
+        if (olderThanDays < 0 || olderThanDays > 3650 || pageIndex < 0 ||
+            pageSize < 1 || pageSize > 100 || query?.Length > 200 ||
+            (status != "all" && status != "available" && status != "unavailable"))
             return BadRequest(new { message = "Invalid search options." });
 
         const string sql = @"
@@ -72,11 +89,16 @@ SELECT p.id, p.name, p.partnumber, p.datemodified,
             ELSE CAST(0 AS bit) END AS ShopifyLinked,
        COUNT(1) OVER() AS TotalCount,
        DATEDIFF(DAY, p.datemodified, SYSUTCDATETIME()) AS DaysSinceModified,
-       p.UnavailableSinceUtc, DATEDIFF(DAY, p.UnavailableSinceUtc, SYSUTCDATETIME()) AS DaysUnavailable
+       p.UnavailableSinceUtc, DATEDIFF(DAY, p.UnavailableSinceUtc, SYSUTCDATETIME()) AS DaysUnavailable,
+       a.status AS CurrentStatus,
+       CASE WHEN EXISTS(SELECT 1 FROM dbo.InventoryCleanupExternalSales x WHERE x.PartId=p.id)
+            THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS ExternalSaleRecorded
 FROM dbo.Parts p
 JOIN dbo.Available a ON a.id=p.availableId
-WHERE LOWER(LTRIM(RTRIM(a.status)))=N'unavailable'
-  AND p.UnavailableSinceUtc<=DATEADD(DAY,-@OlderThanDays,SYSUTCDATETIME())
+WHERE (@Status=N'all' OR LOWER(LTRIM(RTRIM(a.status)))=@Status)
+  AND (@OlderThanDays=0 OR (
+       LOWER(LTRIM(RTRIM(a.status)))=N'unavailable'
+       AND p.UnavailableSinceUtc<=DATEADD(DAY,-@OlderThanDays,SYSUTCDATETIME())))
   AND (@Query=N'' OR p.name LIKE N'%'+@Query+N'%'
                      OR p.partnumber LIKE N'%'+@Query+N'%'
                      OR CONVERT(nvarchar(20),p.id)=@Query)
@@ -89,6 +111,7 @@ OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;";
         await connection.OpenAsync();
         await using var command = new SqlCommand(sql, connection);
         command.Parameters.Add("@OlderThanDays", SqlDbType.Int).Value = olderThanDays;
+        command.Parameters.Add("@Status", SqlDbType.NVarChar, 20).Value = status;
         command.Parameters.Add("@Offset", SqlDbType.Int).Value = pageIndex * pageSize;
         command.Parameters.Add("@PageSize", SqlDbType.Int).Value = pageSize;
         command.Parameters.Add("@Query", SqlDbType.NVarChar, 200).Value = (query ?? "").Trim();
@@ -105,7 +128,9 @@ OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;";
                 shopifyLinked = reader.GetBoolean(5),
                 daysSinceModified = reader.GetInt32(7),
                 unavailableSince = reader.IsDBNull(8) ? (DateTime?)null : reader.GetDateTime(8),
-                daysUnavailable = reader.IsDBNull(9) ? (int?)null : reader.GetInt32(9)
+                daysUnavailable = reader.IsDBNull(9) ? (int?)null : reader.GetInt32(9),
+                status = reader.GetString(10),
+                externalSaleRecorded = reader.GetBoolean(11)
             });
         }
         return Ok(new { item = new { rows, totalCount = count, pageIndex, pageSize,
