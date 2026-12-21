@@ -91,7 +91,7 @@ SELECT p.id, p.name, p.partnumber, p.datemodified,
        DATEDIFF(DAY, p.datemodified, SYSUTCDATETIME()) AS DaysSinceModified,
        p.UnavailableSinceUtc, DATEDIFF(DAY, p.UnavailableSinceUtc, SYSUTCDATETIME()) AS DaysUnavailable,
        a.status AS CurrentStatus,
-       CASE WHEN EXISTS(SELECT 1 FROM dbo.InventoryCleanupExternalSales x WHERE x.PartId=p.id AND x.InvalidatedAtUtc IS NULL AND p.Quantity=0)
+       CASE WHEN EXISTS(SELECT 1 FROM dbo.InventoryCleanupExternalSales x WHERE x.PartId=p.id)
             THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS ExternalSaleRecorded
 FROM dbo.Parts p
 JOIN dbo.Available a ON a.id=p.availableId
@@ -141,7 +141,7 @@ OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;";
                         DateTime LastModified, int DaysSinceModified,
                         DateTime? UnavailableSince, int DaysUnavailable,
                         bool ShopifyLinked, bool HasHistory, bool HasDiscount,
-                        bool ExternalSaleRecorded, bool HasPriorExternalSale, string Status)> GetEligibilityAsync(int id)
+                        bool ExternalSaleRecorded, string Status)> GetEligibilityAsync(int id)
     {
         const string sql = @"
 SELECT p.datemodified, a.status,
@@ -160,10 +160,8 @@ SELECT p.datemodified, a.status,
       THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS HasDiscount,
  DATEDIFF(DAY,p.datemodified,SYSUTCDATETIME()) AS DaysSinceModified,
  p.UnavailableSinceUtc, DATEDIFF(DAY,p.UnavailableSinceUtc,SYSUTCDATETIME()) AS DaysUnavailable,
- CASE WHEN EXISTS(SELECT 1 FROM dbo.InventoryCleanupExternalSales x WHERE x.PartId=p.id AND x.InvalidatedAtUtc IS NULL AND p.Quantity=0)
-      THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS ExternalSaleRecorded,
  CASE WHEN EXISTS(SELECT 1 FROM dbo.InventoryCleanupExternalSales x WHERE x.PartId=p.id)
-      THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS HasPriorExternalSale
+      THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS ExternalSaleRecorded
 FROM dbo.Parts p JOIN dbo.Available a ON a.id=p.availableId
 WHERE p.id=@PartId;";
         await using var connection = new SqlConnection(_connectionString);
@@ -172,7 +170,7 @@ WHERE p.id=@PartId;";
         command.Parameters.Add("@PartId", SqlDbType.Int).Value = id;
         await using var reader = await command.ExecuteReaderAsync();
         if (!await reader.ReadAsync())
-            return (false, false, "Part not found.", default, 0, null, 0, false, false, false, false, false, "");
+            return (false, false, "Part not found.", default, 0, null, 0, false, false, false, false, "");
         var date = reader.GetDateTime(0);
         var status = reader.GetString(1);
         var linked = reader.GetBoolean(2);
@@ -182,7 +180,6 @@ WHERE p.id=@PartId;";
         DateTime? unavailableSince = reader.IsDBNull(6) ? null : reader.GetDateTime(6);
         var daysUnavailable = reader.IsDBNull(7) ? 0 : reader.GetInt32(7);
         var externalSold = reader.GetBoolean(8);
-        var hasPriorExternalSale = reader.GetBoolean(9);
 
         var reason = history
             ? "Shopify order or return history exists; do not permanently delete."
@@ -197,7 +194,7 @@ WHERE p.id=@PartId;";
             : "";
         return (true, reason.Length == 0, reason, date, days,
                 unavailableSince, daysUnavailable, linked, history, discount,
-                externalSold, hasPriorExternalSale, status);
+                externalSold, status);
     }
 
     [HttpGet("{id:int}/preview")]
@@ -232,7 +229,7 @@ WHERE p.id=@PartId;";
             }
         }
         bool canRecordExternalSale =
-            !item.HasHistory && !item.HasDiscount && !item.HasPriorExternalSale &&
+            !item.HasHistory && !item.HasDiscount && !item.ExternalSaleRecorded &&
             (string.Equals(item.Status.Trim(), "available", StringComparison.OrdinalIgnoreCase) ||
              string.Equals(item.Status.Trim(), "unavailable", StringComparison.OrdinalIgnoreCase)) &&
             !(_shippingSettings.AsyncShippingJobsSchemaReady && await _shippingJobs.HasOpenAsync(id));
@@ -242,7 +239,6 @@ WHERE p.id=@PartId;";
             item.UnavailableSince, item.DaysUnavailable,
             item.ShopifyLinked, item.HasHistory, item.HasDiscount,
             item.ExternalSaleRecorded,
-            item.HasPriorExternalSale,
             currentStatus = item.Status,
             canRecordExternalSale,
             shopify,
@@ -269,7 +265,7 @@ WHERE p.id=@PartId;";
         if (user == null) return Unauthorized();
         var current = await GetEligibilityAsync(id);
         if (!current.Found) return NotFound(new { message = "Part not found." });
-        if (current.HasHistory || current.HasDiscount || current.HasPriorExternalSale)
+        if (current.HasHistory || current.HasDiscount || current.ExternalSaleRecorded)
             return Conflict(new { message = "Recorded order, return, discount, or prior manual sale prevents this action." });
         if (!string.Equals(current.Status.Trim(), "available", StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(current.Status.Trim(), "unavailable", StringComparison.OrdinalIgnoreCase))
