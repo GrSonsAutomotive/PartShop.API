@@ -1,5 +1,5 @@
--- PRODUCTION release candidate. Run only after baseline verification and DEV restock regression validation.
--- Reviewed against existing Inventory Cleanup migrations; take a database backup first.
+-- PROD incremental change: manual externally sold inventory cleanup.
+-- Back up the production database before executing. Requires both original Inventory Cleanup migrations.
 -- Depends on 20261117_InventoryCleanup_DEV.sql and
 -- 20261117_InventoryCleanup_Shopify_DEV.sql.
 SET XACT_ABORT ON;
@@ -14,7 +14,6 @@ BEGIN
         PartNumber nvarchar(128) NULL,
         ShopifyProductId bigint NULL,
         VerifiedShopDomain nvarchar(255) NULL,
-        InvalidatedAtUtc datetime2(0) NULL,
         PriorAvailableId int NOT NULL,
         PriorQuantity int NOT NULL,
         ReportedSoldOnUtc datetime2(0) NULL,
@@ -29,37 +28,6 @@ END;
 GO
 IF COL_LENGTH(N'dbo.InventoryCleanupExternalSales', N'VerifiedShopDomain') IS NULL
     ALTER TABLE dbo.InventoryCleanupExternalSales ADD VerifiedShopDomain nvarchar(255) NULL;
-GO
-IF COL_LENGTH(N'dbo.InventoryCleanupExternalSales', N'InvalidatedAtUtc') IS NULL
-    ALTER TABLE dbo.InventoryCleanupExternalSales ADD InvalidatedAtUtc datetime2(0) NULL;
-GO
-
--- Preserve historical attestations, but revoke immediate-delete eligibility
--- when stock is restored or the listing is reactivated/relinked.
-CREATE OR ALTER TRIGGER dbo.InventoryCleanupExternalSales_InvalidateOnRestock
-ON dbo.Parts AFTER UPDATE
-AS
-BEGIN
-    SET NOCOUNT ON;
-    IF CONVERT(int, ISNULL(SESSION_CONTEXT(N'InventoryCleanupShopifyFinalizing'),0)) = 1 RETURN;
-    UPDATE x SET InvalidatedAtUtc=SYSUTCDATETIME()
-    FROM dbo.InventoryCleanupExternalSales x
-    JOIN inserted i ON i.id=x.PartId
-    JOIN dbo.Available a ON a.id=i.availableId
-    WHERE x.InvalidatedAtUtc IS NULL
-      AND (i.Quantity<>0
-           OR LOWER(LTRIM(RTRIM(a.status)))<>N'unavailable'
-           OR ISNULL(i.ShopifyProductId,-1)<>ISNULL(x.ShopifyProductId,-1));
-END;
-GO
--- Invalidate already-incompatible attestations when upgrading an existing DEV database.
-UPDATE x SET InvalidatedAtUtc=SYSUTCDATETIME()
-FROM dbo.InventoryCleanupExternalSales x
-JOIN dbo.Parts p ON p.id=x.PartId
-JOIN dbo.Available a ON a.id=p.availableId
-WHERE x.InvalidatedAtUtc IS NULL
-  AND (p.Quantity<>0 OR LOWER(LTRIM(RTRIM(a.status)))<>N'unavailable'
-       OR ISNULL(p.ShopifyProductId,-1)<>ISNULL(x.ShopifyProductId,-1));
 GO
 
 -- Record an externally sold part ONLY after Shopify has been separately
@@ -191,7 +159,7 @@ BEGIN
     DECLARE @PartName nvarchar(128), @PartSnapshot nvarchar(max),
             @Status nvarchar(128), @UnavailableSinceUtc datetime2(0),
             @ProductId bigint, @VariantId bigint, @InventoryId bigint,
-            @OrderId bigint, @SoldOnUtc datetime2(0), @Quantity int,
+            @OrderId bigint, @SoldOnUtc datetime2(0),
             @AuditRowCount int, @PhotoQueueCount int;
 
     BEGIN TRY
@@ -199,7 +167,7 @@ BEGIN
         SELECT @PartName=p.name, @UnavailableSinceUtc=p.UnavailableSinceUtc,
                @ProductId=p.ShopifyProductId, @VariantId=p.ShopifyVariantId,
                @InventoryId=p.ShopifyInventoryItemId, @Status=a.status,
-               @OrderId=p.ShopifyOrderId, @SoldOnUtc=p.SoldOnUtc, @Quantity=p.Quantity
+               @OrderId=p.ShopifyOrderId, @SoldOnUtc=p.SoldOnUtc
         FROM dbo.Parts p WITH(UPDLOCK,HOLDLOCK)
         INNER JOIN dbo.Available a ON a.id=p.availableId
         WHERE p.id=@PartId;
@@ -208,15 +176,15 @@ BEGIN
         IF LOWER(LTRIM(RTRIM(@Status))) <> N'unavailable'
             THROW 51003, 'Only unavailable parts may be permanently deleted.', 1;
 
-        IF @ExternalSaleOverride=1 AND (@Quantity<>0 OR NOT EXISTS(
-            SELECT 1 FROM dbo.InventoryCleanupExternalSales WHERE PartId=@PartId AND InvalidatedAtUtc IS NULL))
-            THROW 51212, 'No active external sale attestation for this zero-stock part.', 1;
+        IF @ExternalSaleOverride=1 AND NOT EXISTS(
+            SELECT 1 FROM dbo.InventoryCleanupExternalSales WHERE PartId=@PartId)
+            THROW 51212, 'Missing verified manual external sale attestation.', 1;
 
         IF @UnavailableSinceUtc IS NULL OR
            @UnavailableSinceUtc > DATEADD(DAY,-@MinimumAgeDays,SYSUTCDATETIME())
         BEGIN
             IF @ExternalSaleOverride<>1 OR NOT EXISTS(
-                SELECT 1 FROM dbo.InventoryCleanupExternalSales WHERE PartId=@PartId AND InvalidatedAtUtc IS NULL)
+                SELECT 1 FROM dbo.InventoryCleanupExternalSales WHERE PartId=@PartId)
                 THROW 51004, 'Part has not satisfied minimum unavailable age.', 1;
         END;
 
@@ -298,11 +266,11 @@ BEGIN
     BEGIN TRY
       BEGIN TRANSACTION;
       DECLARE @status nvarchar(128), @since datetime2(0),
-              @product bigint, @orderId bigint, @soldOn datetime2(0), @quantity int,
+              @product bigint, @orderId bigint, @soldOn datetime2(0),
               @found bit=0;
       SELECT @status=a.status,@since=p.UnavailableSinceUtc,
              @product=p.ShopifyProductId,@orderId=p.ShopifyOrderId,
-             @soldOn=p.SoldOnUtc,@quantity=p.Quantity,@found=1
+             @soldOn=p.SoldOnUtc,@found=1
       FROM dbo.Parts p WITH(UPDLOCK,HOLDLOCK)
       INNER JOIN dbo.Available a ON a.id=p.availableId WHERE p.id=@PartId;
 
@@ -310,15 +278,13 @@ BEGIN
          THROW 51103, 'Part missing or Shopify product linkage changed.', 1;
       IF LOWER(LTRIM(RTRIM(@status)))<>N'unavailable'
          THROW 51104, 'Part must be unavailable.', 1;
-      IF @ExternalSaleOverride=1 AND (@quantity<>0 OR NOT EXISTS(
-          SELECT 1 FROM dbo.InventoryCleanupExternalSales
-          WHERE PartId=@PartId AND InvalidatedAtUtc IS NULL
-            AND ShopifyProductId=@ShopifyProductId AND VerifiedShopDomain=@ShopDomain))
-         THROW 51212, 'No active external sale attestation matching this zero-stock Shopify listing.', 1;
+      IF @ExternalSaleOverride=1 AND NOT EXISTS(
+          SELECT 1 FROM dbo.InventoryCleanupExternalSales WHERE PartId=@PartId)
+         THROW 51212, 'Missing manual external sale attestation.', 1;
       IF @since IS NULL OR @since>DATEADD(DAY,-90,SYSUTCDATETIME())
       BEGIN
          IF @ExternalSaleOverride<>1 OR NOT EXISTS(
-             SELECT 1 FROM dbo.InventoryCleanupExternalSales WHERE PartId=@PartId AND InvalidatedAtUtc IS NULL)
+             SELECT 1 FROM dbo.InventoryCleanupExternalSales WHERE PartId=@PartId)
              THROW 51105, 'Part has not been unavailable for 90 days.', 1;
       END;
       IF @orderId IS NOT NULL OR @soldOn IS NOT NULL
